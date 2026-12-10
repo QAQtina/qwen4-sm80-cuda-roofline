@@ -8,7 +8,7 @@ Hardware-calibrated CUDA C++ / PTX / WMMA optimization and roofline engineering 
 |---|---|---|---|
 | **Upstream PR #1 (Merged)** | [`vllm-project/vllm#72822`](https://github.com/vllm-project/vllm/pull/72822) | `c=1: +3.93%` (`125.57 → 130.50 tok/s`), `c=1..16: +1.76%..+3.93%` | Reuses existing CuTe-DSL `hc_up_gate_mix_small_m` for SM8x `M < 32` with zero CMake overhead |
 | **Upstream PR #2 (Open)** | [`vllm-project/vllm#73057`](https://github.com/vllm-project/vllm/pull/73057) | `c=1: +5.70%` (`131.29 → 138.78 tok/s`), `c=2: +6.85%`, `c=16: +0.15%` | Unlocks global CuTe-DSL `CuteSkinnyGemm` on SM80 (`elect_one()` guard) + 11-layer A800 plans |
-| **This Repo (Standalone CUDA C++)** | `csrc/hc_down_sm80_kernels.cu` | **`5.10 µs` vs `5.05 µs` physical floor (99% roof)**; `0.0000` 0-ULP error; **`+9.59%`** full ablation | Hand-written CUDA C++/PTX/WMMA beat CuTe-DSL (`5.40 µs`) by `0.3 µs`, kept standalone to avoid CMake bloat in vLLM `csrc/` |
+| **This Repo (Standalone CUDA C++)** | `csrc/hc_down_sm80_kernels.cu` | **`5.10–5.34 µs` vs `~5.0 µs` single-kernel latency floor** (`~2.56 µs` DRAM + `~2.42 µs` launch/drain); `0.0000` 0-ULP error; **`+9.59%`** full ablation | Hand-written CUDA C++/PTX/WMMA beat CuTe-DSL (`5.40 µs`), kept standalone to avoid CMake bloat in vLLM `csrc/` |
 
 > **Cumulative upstream speedup on A800 (`Qwen4-35B-A3B-FP8`, `c=1`)**: `125.57 → 138.78 tok/s` (**`+10.5%`**) from two clean, zero-CMake-cost PRs.
 
@@ -19,10 +19,11 @@ Hardware-calibrated CUDA C++ / PTX / WMMA optimization and roofline engineering 
 1. **Bottleneck Discovery (`torch.profiler`, CUDA Graph ON, `c=1`)**:
    - Unfused `HyperConnection` ops (80 calls/token) consumed **15.8% (`52.1 ms`)** of GPU time on SM80 — exceeding all 40 layers of 256-expert FP8 `MarlinExperts` MoE (`14.57%`).
 2. **A800 Physical Ceiling Calibration** (ECC ON, 40 MB L2):
-   - Sustained HBM copy bandwidth (256 MB D2D): **`1577.2 GB/s`**.
-   - 14-buffer L2-cold CUDA Graph copy (`4.26 MB` × 2 RW = `8.52 MB`): **`7.75 µs`** → fixed CUDA Graph launch/drain floor **`~2.35 µs`**.
-   - **Hard physical floor** to stream one `4.26 MB` (`260 × 8192` BF16) weight matrix from HBM:
-     $$\frac{4.26\text{ MB}}{1577.2\text{ GB/s}} + 2.35\ \mu\text{s} \approx \mathbf{5.05\ \mu\text{s}}$$
+   - Sustained HBM copy bandwidth: **`1662.5 GB/s`** (1 GB D2D copy, peak `1669.4 GB/s`; `1618.1 GB/s` at 256 MB).
+   - 14-buffer L2-cold CUDA Graph copy (`4.26 MB` × 2 RW = `8.52 MB`): **`7.68 µs`** → pure DRAM time `5.12 µs` + fixed single-kernel CUDA Graph launch/drain floor **`~2.4–2.5 µs`**.
+   - **Single-kernel latency floor** to stream one `4.26 MB` (`260 × 8192` BF16) weight matrix from HBM:
+     $$\underbrace{\frac{4.26\text{ MB}}{1662.5\text{ GB/s}}}_{\approx\,2.56\ \mu\text{s}\text{ pure DRAM}} + \underbrace{2.42\ \mu\text{s}}_{\text{fixed launch/drain}} \approx \mathbf{4.98\text{–}5.05\ \mu\text{s}}$$
+   - **Engineering implication**: Even when DRAM transfer approaches hardware limit, ~48% of total latency for a `4.26 MB` kernel is fixed launch/drain overhead (capping net effective payload bandwidth around `~800–839 GB/s`). Further end-to-end gains therefore require **cross-operator fusion** (eliminating separate kernel launches) rather than intra-kernel micro-tuning.
 
 ---
 
@@ -36,7 +37,7 @@ Hardware-calibrated CUDA C++ / PTX / WMMA optimization and roofline engineering 
 | `v1` (65 CTA, 1W/row) | 4 rows/CTA | `15.08 µs` | `0.62×` | `283 GB/s` | `0.0000` | **Under-occupies 108 SMs** (only 65 CTAs!) |
 | `v2_4W` (260 CTA, 4W/row) | 1 row/CTA, 128T | `7.40 µs` | `1.26×` | `576 GB/s` | `0.0000` | Saturates all 108 SMs (`2.4` waves) |
 | `v2_8W` (260 CTA, 8W/row) | 1 row/CTA, 256T | `5.73 µs` | `1.62×` | `744 GB/s` | `0.0000` | Higher warp count hides HBM latency |
-| **`v4` (`ilp256_u4`)** | **256T + 4× unroll MLP + `ld.global.cs/ca`** | **`5.10 µs`** | **`1.82×`** | **`839 GB/s`** | **`0.0000`** | **99% of `5.05 µs` physical floor** (beats CuTe-DSL `5.40 µs` & Triton `7.59 µs`) |
+| **`v4` (`ilp256_u4`)** | **256T + 4× unroll MLP + `ld.global.cs/ca`** | **`5.10–5.34 µs`** | **`1.82×` (vs vLLM)** | **`800–839 GB/s`** | **`0.0000`** | **Hits `~5.0 µs` single-kernel latency floor** (beats CuTe-DSL `5.40 µs` & Triton `7.59 µs`) |
 
 > Why **no shared-memory double buffering (`cp.async`)** at `M=1`? Each weight element is used **exactly once** (zero spatial/temporal reuse); staging weights through smem adds latency without reducing DRAM traffic. Issuing 4 independent 128-bit streaming loads (`ld.global.cs.v4.f32`) before FMA maximizes memory-level parallelism (MLP) directly into registers, while keeping tiny 16 KB activations hot in L1/L2 via `ld.global.ca.v4.f32`.
 
@@ -50,18 +51,32 @@ Hardware-calibrated CUDA C++ / PTX / WMMA optimization and roofline engineering 
 
 ---
 
-## 4. Compiler (`ptxas -v`), Occupancy & SM80 SASS Verification
+## 4. Nsight Compute (`ncu`), Compiler (`ptxas -v`), Occupancy & SM80 SASS Verification
 
-> Shared A800 server restricts hardware performance counters (`ERR_NVGPUCTRPERM`), so microarchitectural claims are verified directly via `nvcc -O3 -arch=sm_80 -Xptxas=-v`, `cudaOccupancyMaxActiveBlocksPerMultiprocessor`, and `cuobjdump --dump-sass`:
+### 4.1 Progressive `ncu` Hardware Counter Audit (`M = 1, K = 8192, N = 260`, Grid `(260, 1)`, Block `256`)
+*(Measured directly via `ncu --section SpeedOfLight --section Occupancy --section WarpStateStats`; `ncu` locks SM base clock to `~1.04 GHz` vs `1.41 GHz` CUDA Graph boost clock.)*
+
+| Stage | Kernel | `ncu` Duration (1.04 GHz) | CUDA Graph L2-Cold (1.41 GHz) | `DRAM Throughput` | `SM Active / Elapsed Cycles` | `Long Scoreboard Stall` (Cycles / %) | `Theoretical / Achieved Occupancy` |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `v1` | `hc_down_v1_naive` (2 B scalar) | `25.06 µs` | `19.97 µs` | `8.99%` | `22,206 / 26,077` | `31.7 cyc (82.0%)` | `100% / 29.5%` |
+| `v2` | `hc_down_v2_float4` (16 B `float4`) | `8.48 µs` | `6.00 µs` | `27.62%` | `5,847 / 8,442` | `15.5 cyc (61.3%)` | `100% / 28.3%` |
+| `v3` | `hc_down_v3_unroll4` (4× ILP unroll) | `7.87 µs` | `5.41 µs` | `28.13%` | `5,118 / 8,288` | **`11.9 cyc (52.9%)`** | `100% / 28.1%` |
+| `v4` | `hc_down_v4_ptx_cs_ca` (+ `ld.global.cs/ca`) | `7.87 µs` | **`5.10–5.34 µs`** | **`28.84%`** | **`5,094 / 8,093`** | `12.4 cyc (54.3%)` | `100% / 28.0%` |
+
+> **Key `ncu` insights**:
+> - `Achieved Occupancy` caps at `~28%` (`0.3 full waves` across 108 SMs) solely because the problem emits `260` output rows (`260 / 864 = 0.30` waves, `~2.4 blocks/SM = 18 warps/SM`), not due to register/smem pressure (`Theoretical Occupancy = 100%`).
+> - Going from `v2` (`total LDG = 2` in SASS, no auto-unroll) to `v3` (explicit 4× ILP) cuts `Long Scoreboard` stall from `15.5 → 11.9 cycles` and `SM Active Cycles` by `12.5%` (`5,847 → 5,118`) at constant `28%` occupancy, while `Elapsed - SM Active ≈ 3,170 cycles (38%)` confirms fixed launch/drain tail overhead dominates short `4.26 MB` kernels.
+
+### 4.2 Compiler (`ptxas -v`) & SM80 SASS Verification
 
 | Kernel | Registers | Local/Spill | Shared Mem | Theoretical Occupancy (A800, 108 SMs) | SM80 SASS Verification |
 |---|---:|---:|---:|---:|---|
-| `hc_down_sm80_ilp256_u4_kernel` | **36** | **0 B / 0 `STL`/`LDL`** | `32 B` | **75.0%** (`6 blocks/SM`, `48 warps/SM`) | `18 LDG.128` (`9 LDG.E.EF` streaming `W`), `8 SHFL`, `1 BAR.SYNC` |
+| `hc_down_sm80_ilp256_u4_kernel` *(no `--use_fast_math`)* | **36** *(32 w/ fast-math)* | **0 B / 0 `STL`/`LDL`** | `32 B` | **75.0%** (`6 blocks/SM`) / **100%** *(w/ fast-math)* | `18 LDG.128` (`9 LDG.E.EF` streaming `W`), `8 SHFL`, `1 BAR.SYNC` |
 | `hc_down_sm80_tc_wmma_kernel<32>` | **40** (cu13.2) / **43** (cu12.0) | **0 B / 0 `STL`/`LDL`** | `8708 B` | **75.0%** (cu13.2, `12 blocks/SM`) / **62.5%** (cu12.0, `10 blocks/SM`) | **`10 HMMA`**, `10 LDG.128` (`5 LDG.E.EF`), **`1 MEMBAR`**, `0 spill` |
 
 ---
 
-## 5. Real Production Bugs Caught & Controlled Verification
+## 5. Concurrency Bug Caught in Code Review & Controlled Verification
 
 1. **Cross-CTA Concurrency Bug Caught in Code Review (`__threadfence()` thread scope)**:
    - Initial draft called `__threadfence()` only inside `if (tid == 0)` after `__syncthreads()`, while all 128 threads wrote to global `partial[]`. Because `__threadfence()` only orders global stores issued by the **calling thread**, threads `1..127` could have uncommitted global writes when `tid == 0` executed `atomicAdd(&counter[tile_id], 1)` and retired the tile.
@@ -69,7 +84,9 @@ Hardware-calibrated CUDA C++ / PTX / WMMA optimization and roofline engineering 
 2. **Controlled Accuracy Root-Cause Check**:
    - Observed `step0` top-5 logprob diff (`max=0.489, mean=0.198`) between baseline and fused E2E runs. Ran a controlled baseline-vs-baseline self-comparison (`run1 vs run2`) and measured `max=0.494, mean=0.209` (strictly larger than baseline-vs-fused, `4/4` top-1 match), proving variance stems from 256-expert `MarlinExperts` atomic non-determinism rather than our 0-ULP fused kernel.
 3. **Roofline Stop-Loss Example — GDN (`fused_recurrent_gated_delta_rule_packed_decode`)**:
-   - At `c=32`, GDN ranked #2 (`11.24%`, `82.5 µs`/call). Rather than blindly rewriting it, roofline calculation showed `32 seqs × 32 heads × 128 × 128 × FP32 × 2 (RW) = 134.2 MB` → **`85.1 µs` hard HBM floor** on A800 (`1577 GB/s`). Microbenchmark confirmed existing FLA Triton already hits **`90–93%`** of A800 HBM bandwidth (`91.1–94.2 µs`), triggering an immediate engineering stop-loss.
+   - At `c=32`, `torch.profiler` (CUPTI pure GPU kernel timestamps) ranked GDN #2 (`11.24%`, **`82.52 µs`/call** across 930 calls).
+   - State traffic per call: `32 seqs × 32 heads × 128 × 128 × 4 B (FP32) × 2 (in-place RW) = 134.22 MB`. Against calibrated 1 GB sustained HBM bandwidth (**`1662.5 GB/s`**), the **pure DRAM transfer floor is `80.7 µs`** — meaning the existing FLA Triton kernel already achieves **`1626 GB/s` (`97.8%` of sustained HBM bandwidth)** in end-to-end execution (where small `qkv/a/b` inputs sit hot in L2).
+   - In an isolated L2-flushed CUDA Graph microbenchmark (`64 MB` zero-flush before each replay), latency measured **`91.1–94.2 µs`**, reflecting `~2.4 µs` graph launch/drain overhead plus dirty-L2 writeback eviction from the flush buffer. Both measurements confirm HBM saturation and trigger an immediate engineering stop-loss.
 
 ---
 
