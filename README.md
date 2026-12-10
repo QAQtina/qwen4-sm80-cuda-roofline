@@ -72,7 +72,7 @@ Hardware-calibrated CUDA C++ / PTX / WMMA optimization and roofline engineering 
 | Kernel | Registers | Local/Spill | Shared Mem | Theoretical Occupancy (A800, 108 SMs) | SM80 SASS Verification |
 |---|---:|---:|---:|---:|---|
 | `hc_down_sm80_ilp256_u4_kernel` *(no `--use_fast_math`)* | **36** *(32 w/ fast-math)* | **0 B / 0 `STL`/`LDL`** | `32 B` | **75.0%** (`6 blocks/SM`) / **100%** *(w/ fast-math)* | `18 LDG.128` (`9 LDG.E.EF` streaming `W`), `8 SHFL`, `1 BAR.SYNC` |
-| `hc_down_sm80_tc_wmma_kernel<32>` | **40** (cu13.2) / **43** (cu12.0) | **0 B / 0 `STL`/`LDL`** | `8708 B` | **75.0%** (cu13.2, `12 blocks/SM`) / **62.5%** (cu12.0, `10 blocks/SM`) | **`10 HMMA`**, `10 LDG.128` (`5 LDG.E.EF`), **`1 MEMBAR`**, `0 spill` |
+| `hc_down_sm80_tc_wmma_kernel<32>` | **40** *(union saves 3 regs on cu12.0)* | **0 B / 0 `STL`/`LDL`** | **`4612 B`** *(via `union`, -47%)* | **75.0%** (`12 blocks/SM`, `48 warps/SM`) | **`10 HMMA`**, `10 LDG.128` (`5 LDG.E.EF`), **`1 MEMBAR`**, `0 spill` |
 
 ---
 

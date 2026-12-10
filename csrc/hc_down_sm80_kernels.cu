@@ -148,8 +148,13 @@ __global__ void hc_down_sm80_tc_wmma_kernel(
     int k_start  = sk * k_per_sk;
     int k_end    = (sk == SPLIT_K - 1) ? K : (k_start + k_per_sk);
 
-    __shared__ __align__(16) __nv_bfloat16 sX[BM][LD];
-    __shared__ __align__(16) __nv_bfloat16 sW[BN][LD];
+    __shared__ __align__(16) union {
+        struct {
+            __nv_bfloat16 sX[BM][LD];
+            __nv_bfloat16 sW[BN][LD];
+        } ab;
+        float c[4][256];
+    } smem;
 
     wmma::fragment<wmma::accumulator, 16, 16, 16, float> c_frag;
     wmma::fill_fragment(c_frag, 0.0f);
@@ -170,20 +175,19 @@ __global__ void hc_down_sm80_tc_wmma_kernel(
         if (gn < N_valid) {
             wv = load_cs_f4(reinterpret_cast<const float4*>(W + (size_t)gn * K + gk));
         }
-        store_f4(&sX[row_load][col_load], xv);
-        store_f4(&sW[row_load][col_load], wv);
+        store_f4(&smem.ab.sX[row_load][col_load], xv);
+        store_f4(&smem.ab.sW[row_load][col_load], wv);
         __syncthreads();
 
         wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> a_frag;
         wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> b_frag;
-        wmma::load_matrix_sync(a_frag, &sX[0][warp * 16], LD);
-        wmma::load_matrix_sync(b_frag, &sW[0][warp * 16], LD);
+        wmma::load_matrix_sync(a_frag, &smem.ab.sX[0][warp * 16], LD);
+        wmma::load_matrix_sync(b_frag, &smem.ab.sW[0][warp * 16], LD);
         wmma::mma_sync(c_frag, a_frag, b_frag, c_frag);
         __syncthreads();
     }
 
-    __shared__ float smem_c[4][256];
-    wmma::store_matrix_sync(smem_c[warp], c_frag, 16, wmma::mem_row_major);
+    wmma::store_matrix_sync(smem.c[warp], c_frag, 16, wmma::mem_row_major);
     __syncthreads();
 
     int grid_n  = (N_valid + BN - 1) / BN;
@@ -193,7 +197,7 @@ __global__ void hc_down_sm80_tc_wmma_kernel(
     #pragma unroll
     for (int e = 0; e < 2; ++e) {
         int idx = tid + e * 128;
-        p_dst[idx] = smem_c[0][idx] + smem_c[1][idx] + smem_c[2][idx] + smem_c[3][idx];
+        p_dst[idx] = smem.c[0][idx] + smem.c[1][idx] + smem.c[2][idx] + smem.c[3][idx];
     }
 
     // Critical memory ordering: ALL 128 writing threads must execute __threadfence()
@@ -244,9 +248,11 @@ void launch_hc_down_silu_sm80(
     auto ip = reinterpret_cast<__nv_bfloat16*>(Out_inj.data_ptr<at::BFloat16>());
 
     if (M <= 2) {
+        TORCH_CHECK(K % 8 == 0, "ilp256_u4 requires K divisible by 8 (128-bit BF16x8 vectorization)");
         hc_down_sm80_ilp256_u4_kernel<<<dim3(N_valid, M), 256, 0, stream>>>(
             xp, wp, lp, ip, M, K, rank, hc_count);
     } else {
+        TORCH_CHECK(K % (32 * 64) == 0, "tc_wmma_sk32 requires K divisible by SPLIT_K * BK (2048)");
         int grid_m = (M + 15) / 16;
         int grid_n = (N_valid + 15) / 16;
         hc_down_sm80_tc_wmma_kernel<32><<<dim3(grid_n, 32, grid_m), 128, 0, stream>>>(
