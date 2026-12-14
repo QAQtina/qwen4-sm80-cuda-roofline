@@ -6,11 +6,21 @@ Hardware-calibrated CUDA C++ / PTX / WMMA optimization and roofline engineering 
 
 | Track | Artifact | Key Result on A800 (SM80) | Why This Track? |
 |---|---|---|---|
-| **Upstream PR #1 (Merged)** | [`vllm-project/vllm#72822`](https://github.com/vllm-project/vllm/pull/72822) | `c=1: +3.93%` (`125.57 → 130.50 tok/s`), `c=1..16: +1.76%..+3.93%` | Reuses existing CuTe-DSL `hc_up_gate_mix_small_m` for SM8x `M < 32` with zero CMake overhead |
-| **Upstream PR #2 (Open)** | [`vllm-project/vllm#73057`](https://github.com/vllm-project/vllm/pull/73057) | `c=1: +5.70%` (`131.29 → 138.78 tok/s`), `c=2: +6.85%`, `c=16: +0.15%` | Unlocks global CuTe-DSL `CuteSkinnyGemm` on SM80 (`elect_one()` guard) + 11-layer A800 plans |
-| **This Repo (Standalone CUDA C++)** | `csrc/hc_down_sm80_kernels.cu` | **`5.10–5.34 µs` vs `~5.0 µs` single-kernel latency floor** (`~2.56 µs` DRAM + `~2.42 µs` launch/drain); `0.0000` 0-ULP error; **`+9.59%`** full ablation | Hand-written CUDA C++/PTX/WMMA beat CuTe-DSL (`5.40 µs`), kept standalone to avoid CMake bloat in vLLM `csrc/` |
+| **Upstream PR #1 (Merged)** | [`vllm-project/vllm#72822`](https://github.com/vllm-project/vllm/pull/72822) | Same-base `c=1`: **TPOT `-4.50%`** (`7.626 → 7.282 ms/tok`), E2E `+4.08%`, Decode `+4.72%`; `c=16`: TPOT `-1.44%` | Enables existing CuTe-DSL `hc_up_gate_mix_small_m` (`M < 32`, `family(80)` guard, benchmarked on A800 SM80) with zero CMake overhead |
+| **Upstream PR #2 (Merged)** | [`vllm-project/vllm#73057`](https://github.com/vllm-project/vllm/pull/73057) | Same-base `c=1`: **TPOT `-5.91%`** (`7.626 → 7.175 ms/tok`), `c=2`: **TPOT `-6.40%`** (`8.493 → 7.950 ms/tok`); `c=16`: TPOT `+0.19%` (flat within jitter) | Unlocks global CuTe-DSL `CuteSkinnyGemm` on SM80 (`elect_one()` guard) + 11-layer A800 plans pruned against high-concurrency regression |
+| **This Repo (Standalone CUDA C++)** | `csrc/hc_down_sm80_kernels.cu` | **`fused_hc_down_silu`** (distinct path from PR #1's `up_gate`): **`5.10–5.34 µs`** vs `~5.0 µs` single-kernel latency floor (`~2.56 µs` DRAM + `~2.42 µs` launch/drain); `0.0000` 0-ULP | Hand-written CUDA C++/PTX/WMMA beat CuTe-DSL (`5.40 µs`), kept standalone to avoid CMake bloat in vLLM `csrc/` |
 
-> **Cumulative upstream speedup on A800 (`Qwen4-35B-A3B-FP8`, `c=1`)**: `125.57 → 138.78 tok/s` (**`+10.5%`**) from two clean, zero-CMake-cost PRs.
+> **Same-base mirrored interleaved ablation (`A→B→C→D→D→C→B→A`, base commit `d1a4c11`, `Qwen4-35B-A3B-FP8`, A800 SM80, 128 output tokens, `enable_prefix_caching=False`, 2 containers × 3 trials = 6 trials/arm)**:
+>
+> | Concurrency | `A` Baseline TPOT (ms) | `B` +PR1 TPOT | `D` +PR2 TPOT | `C` +PR1+PR2 TPOT (min..max) | `C vs A` TPOT / Decode / E2E |
+> |---:|---:|---:|---:|---:|---:|
+> | **`c=1`** | `7.626` `[7.624..7.630]` | `7.282` (`-4.50%`) | `7.175` (`-5.91%`) | **`6.845`** `[6.838..6.853]` | **`-10.24%`** / **`+11.40%`** / **`+10.50%`** (`125.94 → 139.17 tok/s`) |
+> | **`c=2`** | `8.493` `[8.478..8.524]` | `8.260` (`-2.74%`) | `7.950` (`-6.40%`) | **`7.679`** `[7.641..7.704]` | **`-9.58%`** / **`+10.56%`** / **`+9.57%`** (`215.47 → 236.07 tok/s`) |
+> | **`c=4`** | `9.646` `[9.559..9.820]` | `9.493` (`-1.59%`) | `9.604` (`-0.43%`) | **`9.393`** `[9.221..9.453]` | **`-2.62%`** / **`+2.67%`** / **`+2.45%`** (`383.29 → 392.67 tok/s`) |
+> | **`c=8`** | `11.696` `[11.625..11.771]` | `11.509` (`-1.60%`) | `11.634` (`-0.53%`) | **`11.526`** `[11.319..11.609]` | **`-1.45%`** / **`+1.41%`** / **`+1.31%`** (`638.31 → 646.64 tok/s`) |
+> | **`c=16`** | `14.340` `[14.137..14.551]` | `14.134` (`-1.44%`) | `14.367` (`+0.19%`) | **`14.105`** `[13.809..14.283]` | **`-1.64%`** / **`+1.55%`** / **`+0.81%`** (`1053.08 → 1061.61 tok/s`) |
+>
+> *(TPOT is measured directly from per-token streaming timestamps `(t_last - t_first) / 127`, separate from TTFT; `c=1` TTFT stays `47.4–50.5 ms` across arms. Note: standalone `fused_hc_down_silu` benchmarks a different compute path than PR #1's `hc_up_gate_mix_small_m`.)*
 
 ---
 
@@ -65,7 +75,7 @@ Hardware-calibrated CUDA C++ / PTX / WMMA optimization and roofline engineering 
 
 > **Key `ncu` insights**:
 > - `Achieved Occupancy` caps at `~28%` (`0.3 full waves` across 108 SMs) solely because the problem emits `260` output rows (`260 / 864 = 0.30` waves, `~2.4 blocks/SM = 18 warps/SM`), not due to register/smem pressure (`Theoretical Occupancy = 100%`).
-> - Going from `v2` (`total LDG = 2` in SASS, no auto-unroll) to `v3` (explicit 4× ILP) cuts `Long Scoreboard` stall from `15.5 → 11.9 cycles` and `SM Active Cycles` by `12.5%` (`5,847 → 5,118`) at constant `28%` occupancy, while `Elapsed - SM Active ≈ 3,170 cycles (38%)` confirms fixed launch/drain tail overhead dominates short `4.26 MB` kernels.
+> - Going from `v2` (`total LDG = 2` in SASS, no auto-unroll) to `v3` (explicit 4× ILP) cuts `Long Scoreboard` stall from `15.5 → 11.9 cycles` and `SM Active Cycles` by `12.5%` (`5,847 → 5,118`) at constant `28%` occupancy, while `Elapsed - SM Active ≈ 3,170 cycles (38%)` reflects both fixed launch/drain tail overhead and partial-wave SM imbalance (`260 / 108 = 2.41` waves leaves 64 of 108 SMs idle on the final tail wave).
 
 ### 4.2 Compiler (`ptxas -v`) & SM80 SASS Verification
 
@@ -81,11 +91,11 @@ Hardware-calibrated CUDA C++ / PTX / WMMA optimization and roofline engineering 
 1. **Cross-CTA Concurrency Bug Caught in Code Review (`__threadfence()` thread scope)**:
    - Initial draft called `__threadfence()` only inside `if (tid == 0)` after `__syncthreads()`, while all 128 threads wrote to global `partial[]`. Because `__threadfence()` only orders global stores issued by the **calling thread**, threads `1..127` could have uncommitted global writes when `tid == 0` executed `atomicAdd(&counter[tile_id], 1)` and retired the tile.
    - **Fix**: Moved `__threadfence()` **before** `__syncthreads()` so all 128 writing threads fence their own global writes prior to barrier + atomic retire; verified `0/16` failures across `M=1..16` (80 layers × 20 CUDA Graph replays).
-2. **Controlled Accuracy Root-Cause Check**:
-   - Observed `step0` top-5 logprob diff (`max=0.489, mean=0.198`) between baseline and fused E2E runs. Ran a controlled baseline-vs-baseline self-comparison (`run1 vs run2`) and measured `max=0.494, mean=0.209` (strictly larger than baseline-vs-fused, `4/4` top-1 match), proving variance stems from 256-expert `MarlinExperts` atomic non-determinism rather than our 0-ULP fused kernel.
+2. **Controlled Accuracy Sanity Check (Open Non-Determinism Follow-Up)**:
+   - Observed `step0` top-5 logprob diff (`max=0.489, mean=0.198`) between baseline and fused E2E runs. Ran a controlled baseline-vs-baseline self-comparison (`run1 vs run2`) and measured `max=0.494, mean=0.209` (`4/4` top-1 match). This shows the baseline itself exhibits same-magnitude run-to-run variance and is **consistent with / suspected** to stem from MoE atomic non-determinism rather than our 0-ULP fused kernel (full layer-level isolation under `VLLM_BATCH_INVARIANT` is tracked as follow-up work).
 3. **Roofline Stop-Loss Example — GDN (`fused_recurrent_gated_delta_rule_packed_decode`)**:
    - At `c=32`, `torch.profiler` (CUPTI pure GPU kernel timestamps) ranked GDN #2 (`11.24%`, **`82.52 µs`/call** across 930 calls).
-   - State traffic per call: `32 seqs × 32 heads × 128 × 128 × 4 B (FP32) × 2 (in-place RW) = 134.22 MB`. Against calibrated 1 GB sustained HBM bandwidth (**`1662.5 GB/s`**), the **pure DRAM transfer floor is `80.7 µs`** — meaning the existing FLA Triton kernel already achieves **`1626 GB/s` (`97.8%` of sustained HBM bandwidth)** in end-to-end execution (where small `qkv/a/b` inputs sit hot in L2).
+   - State traffic per call: `32 seqs × 32 heads × 128 × 128 × 4 B (FP32) × 2 (in-place RW) = 134.22 MB`. Against calibrated 1 GB sustained HBM bandwidth (**`1662.5 GB/s`**), the **pure DRAM transfer floor is `80.7 µs`** — meaning the existing FLA Triton kernel achieves **`1626 GB/s`** effective state bandwidth (**`97.8%`** of calibrated sustained D2D HBM bandwidth, derived from theoretical state bytes / kernel time rather than an `ncu` DRAM utilization counter) in end-to-end execution (where small `qkv/a/b` inputs sit hot in L2).
    - In an isolated L2-flushed CUDA Graph microbenchmark (`64 MB` zero-flush before each replay), latency measured **`91.1–94.2 µs`**, reflecting `~2.4 µs` graph launch/drain overhead plus dirty-L2 writeback eviction from the flush buffer. Both measurements confirm HBM saturation and trigger an immediate engineering stop-loss.
 
 ---
